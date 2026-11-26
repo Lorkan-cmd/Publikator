@@ -1,24 +1,21 @@
+import os
 import sqlite3
 import json
 import threading
 import logging
 import re
-import os
 from datetime import datetime, timedelta
-from dotenv import load_dotenv
 import telebot
 from telebot import types
 
-# ===== ЗАГРУЗКА ПЕРЕМЕННЫХ ОКРУЖЕНИЯ =====
-load_dotenv()
-
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-MAIN_ADMIN_ID = int(os.getenv("MAIN_ADMIN_ID"))
-CHANNEL_ID = int(os.getenv("CHANNEL_ID"))
-DAILY_SUBMISSION_LIMIT = int(os.getenv("DAILY_SUBMISSION_LIMIT", "3"))
+# ===== НАСТРОЙКИ =====
+BOT_TOKEN = os.environ.get("BOT_TOKEN")
+MAIN_ADMIN_ID = int(os.environ.get("MAIN_ADMIN_ID", "6782892398"))
+CHANNEL_ID = int(os.environ.get("CHANNEL_ID", "-1004439876034"))
+DAILY_SUBMISSION_LIMIT = int(os.environ.get("DAILY_SUBMISSION_LIMIT", "3"))
 
 if not BOT_TOKEN:
-    raise ValueError("BOT_TOKEN не найден в .env файле!")
+    raise ValueError("BOT_TOKEN не найден в переменных окружения!")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 bot = telebot.TeleBot(BOT_TOKEN)
