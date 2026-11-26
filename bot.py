@@ -829,8 +829,9 @@ def handle_photo(message):
         return
     uid = message.from_user.id
     photo = message.photo[-1].file_id
+    has_spoiler = getattr(message, 'has_media_spoiler', False)
     data = user_data.setdefault(uid, {"photos": [], "is_ready_post": False})
-    data["photos"].append(photo)
+    data["photos"].append({"file_id": photo, "has_spoiler": has_spoiler})
 
     if message.media_group_id:
         if uid in album_timers:
@@ -893,7 +894,9 @@ def handle_ready_post(message):
         return
     uid = message.from_user.id
     data = user_data.get(uid, {})
-    data["photos"] = [message.photo[-1].file_id]
+    photo = message.photo[-1].file_id
+    has_spoiler = getattr(message, 'has_media_spoiler', False)
+    data["photos"] = [{"file_id": photo, "has_spoiler": has_spoiler}]
     data["caption"] = message.caption or ""
     data["is_ready_post"] = True
 
@@ -971,7 +974,6 @@ def _process_submission(message, data):
     author_name = data.get("author_name")
     message_to_admin = data.get("message_to_admin")
 
-    # ЛИМИТ ЗАЯВОК
     today_count = get_today_submissions_count(author_id)
     if today_count >= DAILY_SUBMISSION_LIMIT:
         bot.send_message(
@@ -1016,11 +1018,26 @@ def _process_submission(message, data):
         for admin_id in admin_ids:
             try:
                 if len(photos) == 1:
-                    bot.send_photo(admin_id, photos[0], caption=caption, parse_mode="HTML")
+                    bot.send_photo(
+                        admin_id, photos[0]["file_id"],
+                        caption=caption, parse_mode="HTML",
+                        has_spoiler=photos[0].get("has_spoiler", False),
+                    )
                 else:
-                    media = [types.InputMediaPhoto(photos[0], caption=caption, parse_mode="HTML")]
+                    media = [
+                        types.InputMediaPhoto(
+                            photos[0]["file_id"],
+                            caption=caption, parse_mode="HTML",
+                            has_spoiler=photos[0].get("has_spoiler", False),
+                        )
+                    ]
                     for p in photos[1:]:
-                        media.append(types.InputMediaPhoto(p))
+                        media.append(
+                            types.InputMediaPhoto(
+                                p["file_id"],
+                                has_spoiler=p.get("has_spoiler", False),
+                            )
+                        )
                     bot.send_media_group(admin_id, media)
 
                 kb = types.InlineKeyboardMarkup(row_width=2)
@@ -1049,7 +1066,6 @@ def _process_submission(message, data):
     except Exception as e:
         bot.send_message(message.chat.id, f"⚠️ Произошла ошибка: {e}")
         logging.error(e)
-
 
 # ===================================================================
 # ===== ОДОБРЕНИЕ / ОТКЛОНЕНИЕ =====
@@ -1089,11 +1105,26 @@ def approve_callback(call):
         caption_for_channel = "\n\n".join(parts)
 
         if len(sub["photos"]) == 1:
-            bot.send_photo(CHANNEL_ID, sub["photos"][0], caption=caption_for_channel, parse_mode="HTML")
+            bot.send_photo(
+                CHANNEL_ID, sub["photos"][0]["file_id"],
+                caption=caption_for_channel, parse_mode="HTML",
+                has_spoiler=sub["photos"][0].get("has_spoiler", False),
+            )
         else:
-            media = [types.InputMediaPhoto(sub["photos"][0], caption=caption_for_channel, parse_mode="HTML")]
+            media = [
+                types.InputMediaPhoto(
+                    sub["photos"][0]["file_id"],
+                    caption=caption_for_channel, parse_mode="HTML",
+                    has_spoiler=sub["photos"][0].get("has_spoiler", False),
+                )
+            ]
             for p in sub["photos"][1:]:
-                media.append(types.InputMediaPhoto(p))
+                media.append(
+                    types.InputMediaPhoto(
+                        p["file_id"],
+                        has_spoiler=p.get("has_spoiler", False),
+                    )
+                )
             bot.send_media_group(CHANNEL_ID, media)
 
         update_submission_status(sub["id"], "approved")
