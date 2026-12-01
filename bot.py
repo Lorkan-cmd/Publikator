@@ -1,4 +1,5 @@
 import os
+import html
 import sqlite3
 import json
 import threading
@@ -19,8 +20,8 @@ if not BOT_TOKEN:
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 bot = telebot.TeleBot(BOT_TOKEN)
+BOT_ID = bot.get_me().id  # ID самого бота (для защиты от отправки уведомлений боту)
 
-# ... остальной код без изменений ...
 
 # ===================================================================
 # ===== БАЗА ДАННЫХ =====
@@ -273,16 +274,22 @@ def get_stats():
 
 
 def get_all_user_ids():
-    """Получить всех пользователей для рассылки."""
     conn = sqlite3.connect("bot.db")
     c = conn.cursor()
     c.execute("SELECT DISTINCT user_id FROM users")
     ids = [r[0] for r in c.fetchall()]
-    # Добавим также всех авторов заявок (на случай если они не в users)
     c.execute("SELECT DISTINCT author_id FROM submissions")
     ids.extend([r[0] for r in c.fetchall()])
     conn.close()
     return list(set(ids))
+
+
+def normalize_photos(raw):
+    """Совместимость: старые заявки хранили фото как строки, новые — как словари."""
+    return [
+        p if isinstance(p, dict) else {"file_id": p, "has_spoiler": False}
+        for p in raw
+    ]
 
 
 # ===================================================================
@@ -297,14 +304,13 @@ STATE_AUTHOR_NAME = "waiting_author_name"
 STATE_DESC = "waiting_description"
 STATE_LINK = "waiting_channel_link"
 STATE_READY_POST = "waiting_ready_post"
-STATE_READY_POST_NAME = "waiting_ready_post_name"
 STATE_MESSAGE_TO_ADMIN = "waiting_message_to_admin"
 
 ADMIN_ADD_USER = "admin_add_user"
 ADMIN_ADD_HOURS = "admin_add_hours"
 ADMIN_REMOVE_USER = "admin_remove_user"
-ADMIN_REJECT_REASON = "admin_reject_reason"  # НОВОЕ: причина отказа
-ADMIN_BROADCAST_TEXT = "admin_broadcast_text"  # НОВОЕ: текст рассылки
+ADMIN_REJECT_REASON = "admin_reject_reason"
+ADMIN_BROADCAST_TEXT = "admin_broadcast_text"
 ADMIN_BROADCAST_CONFIRM = "admin_broadcast_confirm"
 
 SUPPORT_TEXT = "support_text"
@@ -324,7 +330,6 @@ def get_state(user_id):
 # ===== ПРОВЕРКА БАНА =====
 # ===================================================================
 def check_banned_user(message):
-    """Возвращает True если пользователь забанен (и отправляет сообщение)."""
     if is_banned(message.from_user.id):
         bot.send_message(message.chat.id, "⛔ Ваш аккаунт заблокирован администрацией.")
         return True
@@ -417,7 +422,7 @@ def back_to_start_callback(call):
 
 
 # ===================================================================
-# ===== /status (МОИ ЗАЯВКИ) =====
+# ===== /status =====
 # ===================================================================
 @bot.message_handler(commands=["status"])
 def cmd_status(message):
@@ -446,12 +451,12 @@ def _send_user_status(chat_id, user_id, message_id=None):
 
     text = "📊 <b>Твои заявки:</b>\n\n"
     kb = types.InlineKeyboardMarkup(row_width=1)
-    for i, s in enumerate(subs, 1):
+    for s in subs:
         status_emoji = {"pending": "⏳", "approved": "✅", "rejected": "❌", "cancelled": "🚫"}.get(s["status"], "❓")
         date = s["created_at"][:16].replace("T", " ") if s["created_at"] else "?"
         text += f"<b>#{s['id']}</b> {status_emoji} {s['status'].upper()} — {date}\n"
         if s["status"] == "rejected" and s["rejection_reason"]:
-            text += f"   Причина: {s['rejection_reason']}\n"
+            text += f"   Причина: {html.escape(s['rejection_reason'])}\n"
         text += "\n"
         if s["status"] == "pending":
             kb.add(types.InlineKeyboardButton(f"🚫 Отменить #{s['id']}", callback_data=f"cancel_sub:{s['id']}"))
@@ -546,7 +551,8 @@ def admin_panel_callback(call):
         bot.answer_callback_query(call.id, "⛔ Нет доступа", show_alert=True)
         return
 
-    action = call.data.split("_")[1] if "_" in call.data else ""
+    # ИСПРАВЛЕНО: split("_", 1) — чтобы admin_ban_add давал "ban_add", а не "ban"
+    action = call.data.split("_", 1)[1] if "_" in call.data else ""
 
     if action == "add":
         set_state(call.from_user.id, ADMIN_ADD_USER)
@@ -600,7 +606,8 @@ def admin_panel_callback(call):
             text = "🚫 <b>Забаненные пользователи:</b>\n\n"
             for b in banned[:20]:
                 date = b["banned_at"][:16].replace("T", " ") if b["banned_at"] else "?"
-                text += f"🆔 {b['user_id']}\n   Причина: {b['reason'] or '—'}\n   Дата: {date}\n\n"
+                reason = html.escape(b["reason"]) if b["reason"] else "—"
+                text += f"🆔 {b['user_id']}\n   Причина: {reason}\n   Дата: {date}\n\n"
         kb = types.InlineKeyboardMarkup(row_width=2)
         kb.add(
             types.InlineKeyboardButton("➕ Забанить", callback_data="admin_ban_add"),
@@ -700,12 +707,11 @@ def admin_ban_reason_handler(message):
     set_state(message.from_user.id, None)
     user_data.pop(message.from_user.id, None)
     bot.send_message(message.chat.id, f"⛔ Пользователь {user_id} забанен.")
-    # Уведомить забаненного
     try:
         reason_text = f"\nПричина: {reason}" if reason else ""
         bot.send_message(user_id, f"⛔ Ваш аккаунт заблокирован администрацией.{reason_text}")
-    except Exception:
-        pass
+    except Exception as e:
+        logging.error(f"Не удалось уведомить забаненного {user_id}: {e}")
 
 
 @bot.message_handler(func=lambda m: get_state(m.from_user.id) == "admin_unban_user")
@@ -737,7 +743,7 @@ def admin_broadcast_text_handler(message):
     )
     bot.send_message(
         message.chat.id,
-        f"📢 <b>Превью рассылки:</b>\n\n{message.text}\n\n"
+        f"📢 <b>Превью рассылки:</b>\n\n{html.escape(message.text)}\n\n"
         f"Отправить всем пользователям?",
         parse_mode="HTML", reply_markup=kb,
     )
@@ -749,7 +755,7 @@ def broadcast_callback(call):
         bot.answer_callback_query(call.id, "⛔ Нет доступа", show_alert=True)
         return
 
-    action = call.data.split("_")[1]
+    action = call.data.split("_", 1)[1]
     if action == "cancel":
         set_state(call.from_user.id, None)
         user_data.pop(call.from_user.id, None)
@@ -774,12 +780,13 @@ def broadcast_callback(call):
         success = 0
         failed = 0
         for uid in user_ids:
+            if uid == BOT_ID:
+                continue
             try:
-                bot.send_message(uid, f"📢 <b>Объявление от администрации:</b>\n\n{text}", parse_mode="HTML")
+                bot.send_message(uid, f"📢 <b>Объявление от администрации:</b>\n\n{html.escape(text)}", parse_mode="HTML")
                 success += 1
             except Exception:
                 failed += 1
-            # Небольшая задержка чтобы не упереться в лимиты
             import time
             time.sleep(0.05)
 
@@ -799,7 +806,9 @@ def broadcast_callback(call):
 # ===================================================================
 @bot.callback_query_handler(func=lambda c: c.data.startswith("mode_"))
 def handle_mode_choice(call):
-    if check_banned_user(call.message):
+    # ИСПРАВЛЕНО: проверяем бан пользователя, а не бота
+    if is_banned(call.from_user.id):
+        bot.answer_callback_query(call.id, "⛔ Ваш аккаунт заблокирован.", show_alert=True)
         return
     uid = call.from_user.id
     add_user(uid, call.from_user.username)
@@ -812,11 +821,11 @@ def handle_mode_choice(call):
         bot.send_message(uid, "👉 Отправь мне свой арт (одно фото или сразу альбомом).")
     elif call.data == "mode_ready_post":
         set_state(uid, STATE_READY_POST)
-        user_data[uid] = {"is_ready_post": True}
+        user_data[uid] = {"is_ready_post": True, "photos": []}
         bot.send_message(
             uid,
-            "👉 Перешли или отправь **одно сообщение** с артом и текстом (описание + ссылка на канал).\n"
-            "*(Бот сам распознает фото и текст, стикеры не принимаются)*"
+            "👉 Перешли или отправь пост с артом и текстом (описание + ссылка на канал).\n"
+            "Можно альбомом — бот соберёт все арты."
         )
 
 
@@ -831,6 +840,9 @@ def handle_photo(message):
     photo = message.photo[-1].file_id
     has_spoiler = getattr(message, 'has_media_spoiler', False)
     data = user_data.setdefault(uid, {"photos": [], "is_ready_post": False})
+    # ИСПРАВЛЕНО: сохраняем автора сразу, чтобы кнопка «Пропустить» не теряла его
+    data["author_id"] = message.from_user.id
+    data["author_username"] = message.from_user.username or ""
     data["photos"].append({"file_id": photo, "has_spoiler": has_spoiler})
 
     if message.media_group_id:
@@ -893,35 +905,48 @@ def handle_ready_post(message):
     if check_banned_user(message):
         return
     uid = message.from_user.id
-    data = user_data.get(uid, {})
+    data = user_data.setdefault(uid, {"is_ready_post": True, "photos": []})
+    data.setdefault("photos", [])
+    data["is_ready_post"] = True
+    data["author_id"] = message.from_user.id
+    data["author_username"] = message.from_user.username or ""
+
     photo = message.photo[-1].file_id
     has_spoiler = getattr(message, 'has_media_spoiler', False)
-    data["photos"] = [{"file_id": photo, "has_spoiler": has_spoiler}]
-    data["caption"] = message.caption or ""
-    data["is_ready_post"] = True
+    data["photos"].append({"file_id": photo, "has_spoiler": has_spoiler})
 
-    urls = re.findall(r'(https?://\S+|t\.me/\S+|@\w+)', data["caption"])
+    if message.caption:
+        data["caption"] = message.caption
+
+    if message.media_group_id:
+        if uid in album_timers:
+            album_timers[uid].cancel()
+        timer = threading.Timer(1.5, _finish_ready_post, args=[uid])
+        timer.start()
+        album_timers[uid] = timer
+        return
+
+    _finalize_ready_post(uid)
+
+
+def _finish_ready_post(uid):
+    if get_state(uid) == STATE_READY_POST:
+        _finalize_ready_post(uid)
+
+
+def _finalize_ready_post(uid):
+    data = user_data.get(uid, {})
+    caption = data.get("caption", "")
+
+    urls = re.findall(r'(https?://\S+|t\.me/\S+|@\w+)', caption)
     data["channel_link"] = urls[0] if urls else "Не указана"
 
-    caption_text = data["caption"]
+    caption_text = caption
     if urls:
         caption_text = caption_text.replace(urls[0], "").strip()
     data["description"] = caption_text if caption_text else "Без описания"
 
-    set_state(uid, STATE_READY_POST_NAME)
-    bot.send_message(uid, "✍️ Укажи имя автора (или отправь «-», если хочешь остаться анонимным).")
-
-
-@bot.message_handler(func=lambda m: get_state(m.from_user.id) == STATE_READY_POST_NAME, content_types=["text"])
-def handle_ready_post_name(message):
-    if check_banned_user(message):
-        return
-    uid = message.from_user.id
-    name = message.text.strip()
-    if name == "-":
-        name = None
-    data = user_data.get(uid, {})
-    data["author_name"] = name
+    data["author_name"] = None
     _ask_message_to_admin(uid)
 
 
@@ -969,8 +994,11 @@ def skip_message_callback(call):
 # ===== ОБРАБОТКА ЗАЯВКИ =====
 # ===================================================================
 def _process_submission(message, data):
-    author_id = message.from_user.id
-    author_username = message.from_user.username or ""
+    author_id = data.get("author_id") or message.from_user.id
+    # ИСПРАВЛЕНО: пустой username автора не заменяется username бота
+    author_username = data.get("author_username")
+    if author_username is None:
+        author_username = message.from_user.username or ""
     author_name = data.get("author_name")
     message_to_admin = data.get("message_to_admin")
 
@@ -996,14 +1024,14 @@ def _process_submission(message, data):
     if author_username:
         parts.append(f"🔗 @{author_username}")
     if author_name:
-        parts.append(f"👤 Автор: {author_name}")
+        parts.append(f"👤 Автор: {html.escape(author_name)}")
     else:
         parts.append("👤 Автор: анонимно")
     if channel_link and channel_link != "Не указана":
-        parts.append(f"🌐 Канал: {channel_link}")
+        parts.append(f"🌐 Канал: {html.escape(channel_link)}")
     if message_to_admin:
-        parts.append(f"💬 Сообщение админу: {message_to_admin}")
-    parts.append(f"📝 {description}")
+        parts.append(f"💬 Сообщение админу: {html.escape(message_to_admin)}")
+    parts.append(f"📝 {html.escape(description)}")
 
     caption = "\n".join(parts)
 
@@ -1067,6 +1095,7 @@ def _process_submission(message, data):
         bot.send_message(message.chat.id, f"⚠️ Произошла ошибка: {e}")
         logging.error(e)
 
+
 # ===================================================================
 # ===== ОДОБРЕНИЕ / ОТКЛОНЕНИЕ =====
 # ===================================================================
@@ -1090,18 +1119,20 @@ def approve_callback(call):
         bot.answer_callback_query(call.id, "Заявка не найдена", show_alert=True)
         return
 
+    # ИСПРАВЛЕНО: нормализация фото (старые заявки хранили строки)
     sub = {
         "id": row[0], "author_id": row[1], "author_username": row[2], "author_name": row[3],
-        "photos": json.loads(row[4]), "description": row[5], "channel_link": row[6],
+        "photos": normalize_photos(json.loads(row[4])),
+        "description": row[5], "channel_link": row[6],
         "admin_message_id": row[7], "status": row[8],
     }
 
     try:
-        parts = [sub["description"]]
+        parts = [html.escape(sub["description"])]
         if sub["author_name"] and sub["author_name"] != "анонимно":
-            parts.append(f"👤 Автор: {sub['author_name']}")
+            parts.append(f"👤 Автор: {html.escape(sub['author_name'])}")
         if sub["channel_link"] and sub["channel_link"] != "Не указана":
-            parts.append(f"🔗 Канал автора: {sub['channel_link']}")
+            parts.append(f"🔗 Канал автора: {html.escape(sub['channel_link'])}")
         caption_for_channel = "\n\n".join(parts)
 
         if len(sub["photos"]) == 1:
@@ -1132,11 +1163,20 @@ def approve_callback(call):
             "✅ <b>ОДОБРЕНО И ОПУБЛИКОВАНО</b>",
             call.message.chat.id, call.message.message_id, parse_mode="HTML",
         )
-        bot.send_message(sub["author_id"], "🎉 Твоя заявка одобрена и опубликована в канале!")
     except Exception as e:
         bot.answer_callback_query(call.id, f"Ошибка публикации: {e}", show_alert=True)
         logging.error(e)
         return
+
+    # ИСПРАВЛЕНО: уведомление автору — отдельно, с логированием ошибки
+    try:
+        bot.send_message(sub["author_id"], "🎉 Твоя заявка одобрена и опубликована в канале!")
+    except Exception as e:
+        logging.error(f"Не удалось уведомить автора {sub['author_id']} об одобрении: {e}")
+        try:
+            bot.send_message(call.from_user.id, "⚠️ Опубликовано, но уведомление автору не доставлено (возможно, он заблокировал бота).")
+        except Exception:
+            pass
 
     bot.answer_callback_query(call.id, "Готово")
 
@@ -1177,7 +1217,6 @@ def admin_reject_reason_handler(message):
     if reason == "-":
         reason = None
 
-    # Найти заявку
     conn = sqlite3.connect("bot.db")
     c = conn.cursor()
     c.execute(
@@ -1194,20 +1233,23 @@ def admin_reject_reason_handler(message):
 
     sub_id = row[0]
     update_rejection_reason(sub_id, reason)
-
     bot.send_message(message.chat.id, f"✅ Заявка #{sub_id} отклонена.")
+
+    # ИСПРАВЛЕНО: экранирование причины + логирование + сообщение админу при неудаче
     if reason:
+        notify_text = f"😔 Твоя заявка отклонена.\n\n<b>Причина:</b> {html.escape(reason)}"
+    else:
+        notify_text = "😔 К сожалению, твоя заявка отклонена."
+
+    try:
+        bot.send_message(author_id, notify_text, parse_mode="HTML")
+    except Exception as e:
+        logging.error(f"Не удалось уведомить автора {author_id} об отклонении: {e}")
         try:
             bot.send_message(
-                author_id,
-                f"😔 Твоя заявка отклонена.\n\n<b>Причина:</b> {reason}",
-                parse_mode="HTML",
+                admin_id,
+                f"⚠️ Заявка отклонена, но уведомление автору не доставлено.\nОшибка: {e}"
             )
-        except Exception:
-            pass
-    else:
-        try:
-            bot.send_message(author_id, "😔 К сожалению, твоя заявка отклонена.")
         except Exception:
             pass
 
@@ -1254,7 +1296,7 @@ def support_receive(message):
 @bot.callback_query_handler(func=lambda c: c.data.startswith("support_"))
 def support_confirm_callback(call):
     uid = call.from_user.id
-    action = call.data.split("_")[1]
+    action = call.data.split("_", 1)[1]
 
     if action == "cancel":
         set_state(uid, None)
@@ -1288,7 +1330,7 @@ def support_confirm_callback(call):
 
         header = (
             f"✉️ <b>Сообщение в поддержку</b>\n\n"
-            f"👤 От: {author_name}\n"
+            f"👤 От: {html.escape(author_name)}\n"
             f"🆔 ID: <code>{author_id}</code>\n"
             + (f"🔗 @{author_username}\n" if author_username else "")
         )
@@ -1299,11 +1341,11 @@ def support_confirm_callback(call):
                     if draft["type"] == "photo":
                         bot.send_photo(
                             admin_id, draft["photo_id"],
-                            caption=header + (f"\n📝 {draft['text']}" if draft["text"] else ""),
+                            caption=header + (f"\n📝 {html.escape(draft['text'])}" if draft["text"] else ""),
                             parse_mode="HTML",
                         )
                     else:
-                        bot.send_message(admin_id, header + f"\n📝 {draft['text']}", parse_mode="HTML")
+                        bot.send_message(admin_id, header + f"\n📝 {html.escape(draft['text'])}", parse_mode="HTML")
 
                     kb = types.InlineKeyboardMarkup()
                     kb.add(types.InlineKeyboardButton("💬 Ответить", callback_data=f"reply_to:{author_id}"))
@@ -1360,7 +1402,7 @@ def admin_send_reply(message):
         return
 
     try:
-        bot.send_message(target_id, f"💬 <b>Ответ от поддержки:</b>\n\n{message.text}", parse_mode="HTML")
+        bot.send_message(target_id, f"💬 <b>Ответ от поддержки:</b>\n\n{html.escape(message.text)}", parse_mode="HTML")
         bot.send_message(message.chat.id, f"✅ Ответ отправлен пользователю {target_id}.")
     except Exception as e:
         bot.send_message(
